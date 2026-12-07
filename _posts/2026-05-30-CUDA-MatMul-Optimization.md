@@ -350,6 +350,8 @@ We have two design choice here, to wheither to saved tile in A_shared and B_shar
 
 But since we are working with bf16, it would be a huge waste if our kernels do not use Tensor Core, so let's dive into it
 
+From here on, B is stored N × K: row j of B holds column j of the math B, the same way PyTorch stores `nn.Linear` weights. So the kernels compute C = A·Bᵀ, and A and B are stored the same way, with k running along each row. Most tensor-core code uses this layout. cuBLAS runs at the same speed either way (801 TFLOPS with B stored N × K, 806 with K × N, at 4096³), so it's still a fair baseline.
+
 Tensor core is a special hardware unit in the GPU which does small matrix-matrix multiplications in a single hardware instruction. This comes in multiple flavors: `mma`, `wmma` and `wgmma` instructions. For example:
 ```
 wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16
@@ -404,11 +406,10 @@ __syncthreads(); // 3. other threads wait here until thread 0 finishes 1 and 2
 for (int kk = 0; kk < k; kk += BK) {
         // Load: thread 0 starts both TMA copies. The barrier completes once every thread
         // has arrived and all bytes of sA and sB have landed.
-        barrier::arrival_token token;
         if (threadIdx.x == 0) {
             cuda::device::barrier_expect_tx(bar, sizeof(sA) + sizeof(sB));    // "expect 16,384 bytes"
             cde::cp_async_bulk_tensor_2d_global_to_shared(sA, &mapA, kk, blockIdx.y * BM, bar);
-            cde::cp_async_bulk_tensor_2d_global_to_shared(sB, &mapB, blockIdx.x * BN, kk, bar);
+            cde::cp_async_bulk_tensor_2d_global_to_shared(sB, &mapB, kk, blockIdx.x * BN, bar);
         }
         barrier::arrival_token token = bar.arrive();                          // everyone, thread 0 too
         bar.wait(std::move(token));
@@ -467,13 +468,14 @@ wgmma64(d, desc(address_sA), desc(address_sB));
 
 
 But CUDA library itself does not provide api `wgmma64`, it is actually a function that we defined:
+{% raw %}
 ```cpp
 __device__ void wgmma64(float (&d)[4][8], uint64_t a, uint64_t b) {
     asm volatile(
         "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
         "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
         "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, "
-        "%32, %33, 1, 1, 1, 0, 1;\n"
+        "%32, %33, 1, 1, 1, 0, 0;\n"
         : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]), "+f"(d[0][4]), "+f"(d[0][5]), "+f"(d[0][6]), "+f"(d[0][7]),
           "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]), "+f"(d[1][4]), "+f"(d[1][5]), "+f"(d[1][6]), "+f"(d[1][7]),
           "+f"(d[2][0]), "+f"(d[2][1]), "+f"(d[2][2]), "+f"(d[2][3]), "+f"(d[2][4]), "+f"(d[2][5]), "+f"(d[2][6]), "+f"(d[2][7]),
@@ -481,6 +483,7 @@ __device__ void wgmma64(float (&d)[4][8], uint64_t a, uint64_t b) {
         : "l"(a), "l"(b));
 }
 ```
+{% endraw %}
 
 So in order to understand this code snipnet, you need to know how your cuda/c++ code become GPU instructions:
 ```
@@ -524,9 +527,6 @@ The compiler picks real registers and writes their names into the blanks. In the
 
 add.f32  %f3, %f1, %f2;     // your %0 %1 %2 became %f3 %f1 %f2
 
-The compiler picks real registers and writes their names into the blanks. In the .ptx file you'd see something like:
-
-add.f32  %f3, %f1, %f2;     // your %0 %1 %2 became %f3 %f1 %f2
 
 There are three levels of names:
 
@@ -536,13 +536,14 @@ blank        PTX register      real hardware register (in SASS)
 
 Now we have quite understanded how asm work, let get back to our big boss:
 
+{% raw %}
 ```cpp
 __device__ void wgmma64(float (&d)[4][8], uint64_t a, uint64_t b) {
     asm volatile(
         "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
         "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
         "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, "
-        "%32, %33, 1, 1, 1, 0, 1;\n"
+        "%32, %33, 1, 1, 1, 0, 0;\n"
         : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]), "+f"(d[0][4]), "+f"(d[0][5]), "+f"(d[0][6]), "+f"(d[0][7]),
           "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]), "+f"(d[1][4]), "+f"(d[1][5]), "+f"(d[1][6]), "+f"(d[1][7]),
           "+f"(d[2][0]), "+f"(d[2][1]), "+f"(d[2][2]), "+f"(d[2][3]), "+f"(d[2][4]), "+f"(d[2][5]), "+f"(d[2][6]), "+f"(d[2][7]),
@@ -550,22 +551,19 @@ __device__ void wgmma64(float (&d)[4][8], uint64_t a, uint64_t b) {
         : "l"(a), "l"(b));
 }
 ```
+{% endraw %}
 
-the blanks from %0 to %31 is for the output, %32 is for pointer of a, %33 is for pointer of b. The ` 1, 1, 1, 0, 1` is actually the five settings
+the blanks from %0 to %31 is for the output, %32 is for pointer of a, %33 is for pointer of b. The ` 1, 1, 1, 0, 0` is actually the five settings
 
 The PTX manual gives each one a name:
 
 | Value |  PTX name   |                             Meaning                             |
-
+|---|---|---|
 | 1     | scale-d     | 1 = d += A×B (keep the old sums), 0 = d = A×B (throw them away) |
-
 | 1     | imm-scale-a | 1 = use A as is, -1 = use −A                                    |
-
 | 1     | imm-scale-b | 1 = use B as is, -1 = use −B                                    |
-
 | 0     | imm-trans-a | how A is stored: 0 = k runs along each row                      |
-
-| 1     | imm-trans-b | how B is stored: 1 = n runs along each row                      |
+| 0     | imm-trans-b | how B is stored: 0 = k runs along each row                      |
 
 
 So which 32 values does each thread get, based on PTX ISA manual
