@@ -1,5 +1,5 @@
 ---
-title: "CUDA Matrix Multiplication Optimization"
+title: "CUDA Matrix Multiplication Optimization - From Zero to Hero"
 date: 2026-05-30
 categories:
   - GPU
@@ -7,9 +7,74 @@ categories:
 
 GEMM is the core operation of deep learning. This post optimizes an FP32 GEMM kernel step by step on an H100 and compares each version with cuBLAS. Code: [khanh14ph/CUDA-MatMul](https://github.com/khanh14ph/CUDA-MatMul).
 
+## What is a GPU?
+
+A CPU is built to finish one thread's work as fast as possible. A GPU is built to finish as much total work as possible, even if each single thread is slow.
+
+You can see this in where the chip area goes. A CPU core spends a lot of it on big caches, branch prediction and out-of-order execution, all there to keep one thread from waiting. A GPU spends most of it on arithmetic units, and handles waiting in another way: when one group of threads is stuck on a memory load, the hardware switches to another group that is ready. This switch is almost free, because the registers of every running thread stay on the chip.
+
+Here is a server CPU next to the GPU used in this post:
+
+| | CPU (AMD EPYC 9654) | GPU (NVIDIA H100 SXM) |
+|---|---:|---:|
+| Cores | 96 | 132 SMs |
+| Hardware threads | 192 | 270,336 |
+| FP32 peak | ~7 TFLOPS at base clock | ~67 TFLOPS |
+| Memory bandwidth | 461 GB/s | 3,350 GB/s |
+
+The closest thing to a CPU core on a GPU is the **SM** (streaming multiprocessor), not the "CUDA core", which is only an arithmetic unit. Each SM of the H100 has 128 FP32 units and holds up to 2,048 threads at once.
+
+### How threads are organized
+
+You write a CUDA kernel as the code for one thread, then launch many copies of it. The threads are grouped in three levels:
+
+- **Warp**: 32 threads that execute the same instruction together. This is what the hardware really schedules. When a warp loads from memory, all 32 addresses go out as one request, so it matters a lot whether they sit next to each other.
+- **Block**: a group of warps that runs on one SM. Its threads can share data and wait for each other with `__syncthreads()`.
+- **Grid**: all the blocks of one launch, spread over the SMs.
+
+### Where data lives
+
+| Memory | Size on H100 | Who can see it | Speed |
+|---|---:|---|---|
+| Registers | 256 KB per SM | one thread | fastest |
+| Shared memory | up to 256 KB per SM, shared with the L1 cache | one block | tens of cycles |
+| L2 cache | 50 MB | all SMs | a few hundred cycles |
+| Global memory (HBM) | 80 GB | all SMs | slowest, several hundred cycles |
+
+A CPU decides by itself what to keep in its caches. On a GPU, you decide what goes into shared memory. Much of this post is about that: load from global memory as little as possible, and reuse every loaded value as many times as we can.
+
+## What is GEMM?
+
+GEMM (General Matrix Multiply) computes
+
+$$C = \alpha AB + \beta C$$
+
+with $$A \in \mathbb{R}^{m \times k}$$, $$B \in \mathbb{R}^{k \times n}$$ and $$C \in \mathbb{R}^{m \times n}$$. Each element of $$C$$ is the dot product of one row of $$A$$ and one column of $$B$$. On a CPU, the simplest version is three loops:
+
+```cpp
+for (int i = 0; i < m; ++i) {
+    for (int j = 0; j < n; ++j) {
+        float sum = 0;
+        for (int kk = 0; kk < k; ++kk) {
+            sum += A[i * k + kk] * B[kk * n + j];
+        }
+        C[i * n + j] = alpha * sum + beta * C[i * n + j];
+    }
+}
+```
+
+Linear layers and attention are both mostly matrix multiplications, so this is where a neural network spends most of its time.
+
+GEMM fits a GPU well for two reasons. First, every element of $$C$$ can be computed independently, so there is plenty of work to run in parallel. Second, there is much more math than data. With $$m = n = k = 4096$$ in FP32:
+
+- **Math**: $$mnk$$ multiply-adds, or $$2mnk \approx 137$$ billion operations. At 67 TFLOPS, that takes about 2 ms.
+- **Data**: $$A$$ and $$B$$ are 64 MB each. Reading both once at 3.35 TB/s takes about 0.04 ms.
+
+So memory shouldn't be the bottleneck, but only if we reuse what we load. The three loops above load two values for every multiply-add. If all of those loads went to global memory, that would be 550 GB of traffic, or about 164 ms. The kernels below are mostly about closing this gap.
+
 ## Setup
 
-We compute $$C = \alpha AB + \beta C$$ with $$A \in \mathbb{R}^{m \times k}$$, $$B \in \mathbb{R}^{k \times n}$$, $$C \in \mathbb{R}^{m \times n}$$, all FP32, row-major and unpadded. Benchmarks use $$m = n = k = 4096$$, $$\alpha = 1$$, $$\beta = 0$$, and report $$2mnk$$ divided by the kernel time. For reference, the H100's FP32 peak is about 67 TFLOPS.
+All matrices are FP32, row-major and unpadded. Benchmarks use $$m = n = k = 4096$$, $$\alpha = 1$$, $$\beta = 0$$, and report $$2mnk$$ divided by the kernel time. For reference, the H100's FP32 peak is about 67 TFLOPS.
 
 Every kernel is checked against an FP64 CPU reference before it is timed.
 
@@ -359,12 +424,12 @@ wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16
 
 In our kernel, `wgmma` , in a shuffled ("swizzled") layout. 
 Tensor core instructions reads both inputs from shared memory, but it need a very specific layout of chunks in SMEM - which isn’t simply row or column major. Here’s the diagram from Nvidia:
-![alt text](../images/smem_layout.png)
+![alt text](/images/smem_layout.png)
 This layout is heavily swizzled and too complex to be loaded by hand. Nvidia has implemented swizzling is order to avoid shared memory bank conflicts.
 
 TMA (Tensor Memory Accelerator) TMA is a new hardware piece introduced in Hopper architecture. It is a faster way to load tiles of multi-dimensional matrices between GMEM and SMEM. This is implemented in an independent hardware unit, making it much faster than custom loads. TMA loads directly support the swizzling patterns required by tensor cores.
 
-![alt text](../images/tma.png)
+![alt text](/images/tma.png)
 So how do we let TMA read the input matrices and save them in swizzled format in shared memory? We need to construct a map `CUtensorMap` from the original input matrix:
 ```cpp
 static CUtensorMap make_tma_map(bf16 const* ptr, int rows, int cols) {
@@ -571,3 +636,78 @@ So which 32 values does each thread get, based on PTX ISA manual
 - those rows are cut into 16×16 squares
 - each thread gets 8 values per square, and with 4 squares that's 32
 
+![alt text](/images/TC_output_split.png)
+
+## v7: Bigger tiles
+
+v6 reaches 285 TFLOPS with each block computing a 64×64 tile of C. v7 grows the tile to 128×128 and keeps the same 128 threads. It's the same idea as v3 → v4: each thread computes more outputs from every value it loads.
+
+What one K step (one trip of the main loop) does:
+
+| | v6 | v7 |
+|---|---|---|
+| Tile of C per block | 64 × 64 | 128 × 128 |
+| Loaded into sA + sB | 16 KB | 32 KB |
+| Multiply-adds | 262,144 | 1,048,576 |
+| wgmma calls | 4 × m64n64k16 | 8 × m64n128k16 |
+| `d` per thread | 32 floats | 128 floats |
+
+v7 loads 2× more data per step but does 4× more math with it.
+
+BK stays 64, because 64 bf16 values × 2 bytes = 128 bytes, exactly one row of the 128-byte swizzle. With this swizzle, TMA can't copy a box whose rows are wider than that. So BM and BN grow instead:
+
+```cpp
+constexpr int BM = 128, BN = 128, BK = 64;
+cuuint32_t box[2] = {BK, cuuint32_t(box_rows)};   // in make_tma_map: 64 k wide, 128 rows tall
+```
+
+The rows of sB are still 64 values of k (128 bytes), so `desc()` doesn't change at all. This is where storing B as N × K pays off: with K × N, the rows of sB would be 128 values of n (256 bytes), two swizzle pieces side by side.
+
+The wgmma becomes `m64n128k16`. One call now covers all 128 columns, so its output is 64×128 and each thread holds 64 floats: blanks %0 to %63 for `d`, then %64 and %65 for the two descriptors.
+
+But wgmma's M is always 64, so the 128 rows of the tile take two sets of calls:
+
+```
+             k: 0-15  16-31  32-47  48-63
+rows 0-63    :  call1 call2  call3  call4
+rows 64-127  :  call5 call6  call7  call8
+```
+
+```cpp
+float d[BM / 64][BN / 16][8] = {};   // [top/bottom half][16-column group][8]: 128 per thread
+...
+#pragma unroll
+for (int m = 0; m < BM / 64; m++) {            // top 64 rows, then bottom 64 rows
+    for (int j = 0; j < BK / 16; j++) {        // 4 steps of 16 k
+        wgmma128(d[m], desc(&sA[m * 64 * BK + 16 * j]), desc(&sB[16 * j]));
+    }
+}
+```
+
+The bottom half of sA starts 64 rows × 128 bytes = 8192 bytes in. That's a multiple of 1024, so it begins at the start of a swizzle pattern and the same `desc()` works. The store loop is v6's, run once per half (`row = m * 64 + warp * 16 + lane / 4`).
+
+The `#pragma unroll` is not optional. Registers have no addresses, so `d[m]` with a loop counter `m` can't stay in registers. My first version had no `#pragma unroll`, and the compiler moved all of `d` to local memory (`512 bytes stack frame`). With it, the loop is unrolled into 8 separate calls: 0 bytes of stack, 154 registers. The SASS shows the top half in R24-R87 and the bottom half in R88-R151:
+
+```
+HGMMA.64x128x16.F32.BF16 R24, gdesc[UR4], R24 ;    // top half, 4 of these
+HGMMA.64x128x16.F32.BF16 R88, gdesc[UR4], R88 ;    // bottom half, 4 of these
+```
+
+Results at 4096³ on an H100:
+
+| Kernel | Time (ms) | TFLOPS |
+|---|---:|---:|
+| v6: wgmma + TMA, 64×64 tiles | 0.4819 | 285.20 |
+| v7: 128×128 tiles | 0.3132 | 438.80 |
+| cuBLAS (B stored N × K) | 0.1698 | 809.35 |
+
+That's 1.54× faster than v6, and v7 reaches 54% of cuBLAS.
+
+The price is registers: `d` went from 32 to 128 floats per thread. A 128×256 tile would need 256, and a thread can have at most 255 registers. Also, each K step still loads, waits, then computes, so the tensor cores sit idle while TMA is copying. Overlapping the two is the next step (Kernel 4 in the worklog).
+
+## v8: Overlap load with computation
+![Load and compute take turns](/images/overlap.png)
+
+Above are the steps of v7's main loop (`for kk`): each trip first loads the next 64 values of K from A and B into shared memory, then the tensor cores compute on them. The two take turns, so the tensor cores sit idle during every load and TMA sits idle during every compute. v8 makes them overlap. 
+
+We could create this overlap by using producer-consumer technique. The producer will load data to a shared queue, and the consumer (Tensor Core) will take from that and perform computation
