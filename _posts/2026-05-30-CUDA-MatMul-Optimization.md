@@ -631,12 +631,36 @@ The PTX manual gives each one a name:
 | 0     | imm-trans-b | how B is stored: 0 = k runs along each row                      |
 
 
-So which 32 values does each thread get, based on PTX ISA manual
-- each warp (32 threads) owns 16 rows
-- those rows are cut into 16×16 squares
-- each thread gets 8 values per square, and with 4 squares that's 32
+So which cell of the output matrix is saved to register array `d` of each threads ? 
 
+An SM is split into 4 SM sub-partition, each sub-partition has its own tensor core and its own register. The tensor core of each sub-partition will handle a split in the output
 ![alt text](/images/TC_output_split.png)
+
+You can check other wgmma layout in https://docs.nvidia.com/cuda/parallel-thread-execution/#asynchronous-warpgroup-level-matrix-register-fragment
+
+Knowing how the four warps split the work, we can guess why Hopper introduced the warpgroup instead of letting each warp drive its tensor core on its own, as the previous generation (Ampere) did with `mma.sync`. The per-warp way still works on H100, but the FlashAttention-3 paper reports that it only reaches about two-thirds of peak, so wgmma is needed for full speed.
+
+In both designs each warp computes 16 rows of the output and needs the same number of registers, so that isn't the difference. NVIDIA doesn't document the reason, but two likely ones are:
+
+- **Shared B:** all four sub-partitions need the same B. With one shared instruction, the hardware can read B once instead of four times.
+- **Fewer instructions:** one big instruction replaces four smaller ones.
+
+So how we map this back to C ? 
+
+Based on the output layout pattern above, we can simply do it like this:
+
+{% raw %}
+```cpp 
+bf16* block_C = C + blockIdx.y * BM * n + blockIdx.x * BN;
+int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+float* v = &d[0][0];  // d as one flat list: d0, d1, d2, ... like the PTX figure
+#pragma unroll
+for (int b = 0; b < BN / 4; b++) {
+    int row = warp * 16 + 8 * (b % 2) + lane / 4;
+    int col = 8 * (b / 2) + 2 * (lane % 4);
+    *(__nv_bfloat162*)&block_C[row * n + col] = __floats2bfloat162_rn(v[2 * b], v[2 * b + 1]);
+}
+```
 
 ## v7: Bigger tiles
 
