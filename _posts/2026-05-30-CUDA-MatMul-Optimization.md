@@ -5,7 +5,7 @@ categories:
   - GPU
 ---
 
-GEMM is the core operation of deep learning. This post optimizes an FP32 GEMM kernel step by step on an H100 and compares each version with cuBLAS. Code: [khanh14ph/CUDA-MatMul](https://github.com/khanh14ph/CUDA-MatMul).
+GEMM is the core operation of deep learning. This post optimizes a GEMM kernel step by step on an H100, from plain FP32 CUDA cores to BF16 tensor cores (wgmma + TMA), and compares each version with cuBLAS. Code: [khanh14ph/CUDA-MatMul](https://github.com/khanh14ph/CUDA-MatMul).
 
 ## What is a GPU?
 
