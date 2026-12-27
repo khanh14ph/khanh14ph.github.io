@@ -535,16 +535,16 @@ wgmma64(d, desc(address_sA), desc(address_sB));
 But CUDA library itself does not provide api `wgmma64`, it is actually a function that we defined:
 {% raw %}
 ```cpp
-__device__ void wgmma64(float (&d)[4][8], uint64_t a, uint64_t b) {
+__device__ void wgmma64(float (&d)[32], uint64_t a, uint64_t b) {
     asm volatile(
         "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
         "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
         "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, "
         "%32, %33, 1, 1, 1, 0, 0;\n"
-        : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]), "+f"(d[0][4]), "+f"(d[0][5]), "+f"(d[0][6]), "+f"(d[0][7]),
-          "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]), "+f"(d[1][4]), "+f"(d[1][5]), "+f"(d[1][6]), "+f"(d[1][7]),
-          "+f"(d[2][0]), "+f"(d[2][1]), "+f"(d[2][2]), "+f"(d[2][3]), "+f"(d[2][4]), "+f"(d[2][5]), "+f"(d[2][6]), "+f"(d[2][7]),
-          "+f"(d[3][0]), "+f"(d[3][1]), "+f"(d[3][2]), "+f"(d[3][3]), "+f"(d[3][4]), "+f"(d[3][5]), "+f"(d[3][6]), "+f"(d[3][7])
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
+          "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
+          "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
+          "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
         : "l"(a), "l"(b));
 }
 ```
@@ -603,16 +603,16 @@ Now we have quite understanded how asm work, let get back to our big boss:
 
 {% raw %}
 ```cpp
-__device__ void wgmma64(float (&d)[4][8], uint64_t a, uint64_t b) {
+__device__ void wgmma64(float (&d)[32], uint64_t a, uint64_t b) {
     asm volatile(
         "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
         "{%0, %1, %2, %3, %4, %5, %6, %7, %8, %9, %10, %11, %12, %13, %14, %15, "
         "%16, %17, %18, %19, %20, %21, %22, %23, %24, %25, %26, %27, %28, %29, %30, %31}, "
         "%32, %33, 1, 1, 1, 0, 0;\n"
-        : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]), "+f"(d[0][4]), "+f"(d[0][5]), "+f"(d[0][6]), "+f"(d[0][7]),
-          "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]), "+f"(d[1][4]), "+f"(d[1][5]), "+f"(d[1][6]), "+f"(d[1][7]),
-          "+f"(d[2][0]), "+f"(d[2][1]), "+f"(d[2][2]), "+f"(d[2][3]), "+f"(d[2][4]), "+f"(d[2][5]), "+f"(d[2][6]), "+f"(d[2][7]),
-          "+f"(d[3][0]), "+f"(d[3][1]), "+f"(d[3][2]), "+f"(d[3][3]), "+f"(d[3][4]), "+f"(d[3][5]), "+f"(d[3][6]), "+f"(d[3][7])
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]), "+f"(d[6]), "+f"(d[7]),
+          "+f"(d[8]), "+f"(d[9]), "+f"(d[10]), "+f"(d[11]), "+f"(d[12]), "+f"(d[13]), "+f"(d[14]), "+f"(d[15]),
+          "+f"(d[16]), "+f"(d[17]), "+f"(d[18]), "+f"(d[19]), "+f"(d[20]), "+f"(d[21]), "+f"(d[22]), "+f"(d[23]),
+          "+f"(d[24]), "+f"(d[25]), "+f"(d[26]), "+f"(d[27]), "+f"(d[28]), "+f"(d[29]), "+f"(d[30]), "+f"(d[31])
         : "l"(a), "l"(b));
 }
 ```
@@ -647,24 +647,27 @@ In both designs each warp computes 16 rows of the output and needs the same numb
 
 So how we map this back to C ? 
 
-Based on the output layout pattern above, we can simply do it like this:
+Based on the output layout pattern above, we can simply loop through each 8x8 block within a split of a warp:
 
-{% raw %}
-```cpp 
+```cpp
+float d[BM * BN / 128] = {};  // 64x64 outputs over 128 threads: 32 per thread; d[i] is the PTX figure's di
+...
 bf16* block_C = C + blockIdx.y * BM * n + blockIdx.x * BN;
 int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-float* v = &d[0][0];  // d as one flat list: d0, d1, d2, ... like the PTX figure
 #pragma unroll
-for (int b = 0; b < BN / 4; b++) {
-    int row = warp * 16 + 8 * (b % 2) + lane / 4;
-    int col = 8 * (b / 2) + 2 * (lane % 4);
-    *(__nv_bfloat162*)&block_C[row * n + col] = __floats2bfloat162_rn(v[2 * b], v[2 * b + 1]);
+for (int c = 0; c < BN / 8; c++) {  // 8x8 blocks across
+#pragma unroll
+    for (int r = 0; r < 2; r++) {   // 8x8 blocks down
+        int row = warp * 16 + 8 * r + lane / 4;
+        int col = 8 * c + 2 * (lane % 4);
+        int i = 2 * (2 * c + r);    // block (r, c) is block number 2c + r
+        *(__nv_bfloat162*)&block_C[row * n + col] = __floats2bfloat162_rn(d[i], d[i + 1]);
+    }
 }
 ```
-
 ## v7: Bigger tiles
 
-v6 reaches 285 TFLOPS with each block computing a 64×64 tile of C. v7 grows the tile to 128×128 and keeps the same 128 threads. It's the same idea as v3 → v4: each thread computes more outputs from every value it loads.
+v6 reaches 302 TFLOPS with each block computing a 64×64 tile of C. v7 grows the tile to 128×128 and keeps the same 128 threads. It's the same idea as v3 → v4: each thread computes more outputs from every value it loads.
 
 What one K step (one trip of the main loop) does:
 
@@ -678,7 +681,7 @@ What one K step (one trip of the main loop) does:
 
 v7 loads 2× more data per step but does 4× more math with it.
 
-BK stays 64, because 64 bf16 values × 2 bytes = 128 bytes, exactly one row of the 128-byte swizzle. With this swizzle, TMA can't copy a box whose rows are wider than that. So BM and BN grow instead:
+Why not grow BK? With the 128-byte swizzle, a TMA box row can be at most 128 bytes = 64 bf16 values, so BK = 64 is already the max. It wouldn't help anyway: each K step loads (BM + BN) × BK values for BM × BN × BK multiply-adds, so BK cancels out of the reuse. So BM and BN grow:
 
 ```cpp
 constexpr int BM = 128, BN = 128, BK = 64;
@@ -698,7 +701,7 @@ rows 64-127  :  call5 call6  call7  call8
 ```
 
 ```cpp
-float d[BM / 64][BN / 16][8] = {};   // [top/bottom half][16-column group][8]: 128 per thread
+float d[BM / 64][64 * BN / 128] = {};   // [top/bottom half][64 rows x BN cols over 128 threads = 64 values]
 ...
 #pragma unroll
 for (int m = 0; m < BM / 64; m++) {            // top 64 rows, then bottom 64 rows
@@ -708,24 +711,20 @@ for (int m = 0; m < BM / 64; m++) {            // top 64 rows, then bottom 64 ro
 }
 ```
 
-The bottom half of sA starts 64 rows × 128 bytes = 8192 bytes in. That's a multiple of 1024, so it begins at the start of a swizzle pattern and the same `desc()` works. The store loop is v6's, run once per half (`row = m * 64 + warp * 16 + lane / 4`).
 
-The `#pragma unroll` is not optional. Registers have no addresses, so `d[m]` with a loop counter `m` can't stay in registers. My first version had no `#pragma unroll`, and the compiler moved all of `d` to local memory (`512 bytes stack frame`). With it, the loop is unrolled into 8 separate calls: 0 bytes of stack, 154 registers. The SASS shows the top half in R24-R87 and the bottom half in R88-R151:
+The bottom half of sA starts 64 rows × 128 bytes = 8192 bytes in. That's a multiple of 1024, so it begins at the start of a swizzle pattern and the same `desc()` works. The store loop is v6's, run once per half (`row = m * 64 + warp * 16 + 8 * r + lane / 4`).
 
-```
-HGMMA.64x128x16.F32.BF16 R24, gdesc[UR4], R24 ;    // top half, 4 of these
-HGMMA.64x128x16.F32.BF16 R88, gdesc[UR4], R88 ;    // bottom half, 4 of these
-```
+Registers have no addresses, so `d[m]` can only stay in registers if `m` is a fixed number at compile time, which means the loops over `m` must be unrolled. nvcc usually unrolls small loops like these by itself, but it's not guaranteed. In my first version of v7 (which still stored one 2-byte value at a time, 64 stores per half), it unrolled the compute loop but not the store loop. It then moved all of `d` to local memory (`512 bytes stack frame`), and the kernel got 10% slower (0.3444 ms vs 0.3127 ms). `#pragma unroll` forces the unroll, so I put it on every loop that indexes `d`.
 
-Results at 4096³ on an H100:
-
+Results at 4096³ on an H100 (all three measured in the same run):
+ 
 | Kernel | Time (ms) | TFLOPS |
 |---|---:|---:|
-| v6: wgmma + TMA, 64×64 tiles | 0.4819 | 285.20 |
-| v7: 128×128 tiles | 0.3132 | 438.80 |
-| cuBLAS (B stored N × K) | 0.1698 | 809.35 |
+| v6: wgmma + TMA, 64×64 tiles | 0.4551 | 302.00 |
+| v7: 128×128 tiles | 0.2746 | 500.51 |
+| cuBLAS (B stored N × K) | 0.1755 | 783.13 |
 
-That's 1.54× faster than v6, and v7 reaches 54% of cuBLAS.
+That's 1.66× faster than v6, and v7 reaches 64% of cuBLAS.
 
 The price is registers: `d` went from 32 to 128 floats per thread. A 128×256 tile would need 256, and a thread can have at most 255 registers. Also, each K step still loads, waits, then computes, so the tensor cores sit idle while TMA is copying. Overlapping the two is the next step (Kernel 4 in the worklog).
 
