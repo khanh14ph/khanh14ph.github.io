@@ -694,6 +694,8 @@ The wgmma becomes `m64n128k16`. One call now covers all 128 columns, so its outp
 
 But wgmma's M is always 64, so the 128 rows of the tile take two sets of calls:
 
+![alt text](/images/v7_img.png)
+
 ```
              k: 0-15  16-31  32-47  48-63
 rows 0-63    :  call1 call2  call3  call4
@@ -717,7 +719,7 @@ The bottom half of sA starts 64 rows × 128 bytes = 8192 bytes in. That's a mult
 Registers have no addresses, so `d[m]` can only stay in registers if `m` is a fixed number at compile time, which means the loops over `m` must be unrolled. nvcc usually unrolls small loops like these by itself, but it's not guaranteed. In my first version of v7 (which still stored one 2-byte value at a time, 64 stores per half), it unrolled the compute loop but not the store loop. It then moved all of `d` to local memory (`512 bytes stack frame`), and the kernel got 10% slower (0.3444 ms vs 0.3127 ms). `#pragma unroll` forces the unroll, so I put it on every loop that indexes `d`.
 
 Results at 4096³ on an H100 (all three measured in the same run):
- 
+
 | Kernel | Time (ms) | TFLOPS |
 |---|---:|---:|
 | v6: wgmma + TMA, 64×64 tiles | 0.4551 | 302.00 |
@@ -726,11 +728,23 @@ Results at 4096³ on an H100 (all three measured in the same run):
 
 That's 1.66× faster than v6, and v7 reaches 64% of cuBLAS.
 
-The price is registers: `d` went from 32 to 128 floats per thread. A 128×256 tile would need 256, and a thread can have at most 255 registers. Also, each K step still loads, waits, then computes, so the tensor cores sit idle while TMA is copying. Overlapping the two is the next step (Kernel 4 in the worklog).
+At this point, you may wonder why we don't just make BM and BN as big as possible. There are two limits:
+- **TMA:** one copy can move at most 256 rows (though you could issue several copies).
+- **Registers:** the whole BM × BN output tile stays in registers, one register per value, and an SM has only 65,536 registers. BM × BN must stay well below that, to leave room for addresses, counters, etc.
+
+So the largest tile we can use is 128×256: 32,768 values, half of the SM's registers. Let's call this kernel v7.1. It can't keep v7's 128 threads: 32,768 values over 128 threads is 256 registers per thread, over the 255 limit. So v7.1 uses 256 threads (2 warpgroups). Each warpgroup computes 64 rows × 256 columns with 4 `m64n256k16` calls per K step, which is 128 values per thread, the same as v7.
+
+However, v7.1 is slower: 0.41 ms vs v7's 0.27 ms. The reason is how many blocks fit on one SM. Compiling with `-Xptxas -v` shows both kernels use 154 registers per thread (128 for `d`, the rest for addresses, counters, etc.), and the GPU hands registers out in steps of 8, so each thread takes 160:
+- v7: 128 threads × 160 = 20,480 registers per block, so 3 blocks fit in an SM
+- v7.1: 256 threads × 160 = 40,960 registers per block, so only 1 block fits
+
+With several blocks on an SM, one block can use the tensor cores while another waits for TMA to copy its next chunk into shared memory. With only 1 block, nothing fills those waits. To check this, I forced v7 down to 1 block per SM, and it slowed to 0.59 ms. So the bigger tile does help (0.41 vs 0.59 ms at 1 block per SM), but losing the other blocks costs more.
+
+But even with 1 block, loading and computing are independent jobs: TMA could copy the next chunk from global memory into shared memory while the tensor cores compute on the current one. That's what the next kernel does, using the producer-consumer pattern.
 
 ## v8: Overlap load with computation
 ![Load and compute take turns](/images/overlap.png)
 
-Above are the steps of v7's main loop (`for kk`): each trip first loads the next 64 values of K from A and B into shared memory, then the tensor cores compute on them. The two take turns, so the tensor cores sit idle during every load and TMA sits idle during every compute. v8 makes them overlap. 
+Above are the steps of v7's main loop (`for kk`): each trip first copies the next chunk of A (128 rows × 64 values of K) and of B (128 rows × 64 values of K) into shared memory, then the tensor cores compute on them. The two take turns, so the tensor cores sit idle during every load and TMA sits idle during every compute. v8 makes them overlap. 
 
 We could create this overlap by using producer-consumer technique. The producer will load data to a shared queue, and the consumer (Tensor Core) will take from that and perform computation
